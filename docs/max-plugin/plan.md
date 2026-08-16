@@ -323,9 +323,9 @@ export type MaxAccountConfig = {
   /** Default true; set false to disable this MAX account without removing it. */
   enabled?: boolean;
 
-  /** Bot token issued by dev.max.ru. Mutually exclusive with tokenFile. */
+  /** Bot token issued by dev.max.ru. Prefer `tokenFile` in production (per §8 decision #19 — keeps secrets out of the JSON config). Mutually exclusive with `tokenFile`; if neither is set, the resolver falls back to the `MAX_BOT_TOKEN` env var. */
   token?: SecretInput;
-  /** Path to file containing the bot token (for secret managers). */
+  /** Path to file containing the bot token (recommended per §8 decision #19; matches the `extensions/telegram/src/token.ts` convention). Mutually exclusive with `token`. */
   tokenFile?: string;
 
   /** Optional API base URL override (default: https://platform-api.max.ru). */
@@ -422,6 +422,24 @@ const MaxAccountSchemaBase = z
   })
   .strict();
 
+// Reject the `token` + `tokenFile` combination in both single-account and
+// per-account shapes. Neither-set is allowed — the runtime falls back to the
+// `MAX_BOT_TOKEN` env var (matches `extensions/telegram/src/token.ts` priority
+// env → tokenFile → config).
+const requireTokenMutex = (
+  value: { token?: unknown; tokenFile?: string | undefined },
+  ctx: z.RefinementCtx,
+) => {
+  if (value.token && value.tokenFile) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message:
+        "channels.max-messenger: provide exactly one of `token` or `tokenFile`, not both (prefer `tokenFile` per §8 decision #19).",
+      path: ["tokenFile"],
+    });
+  }
+};
+
 const MaxAccountSchema = MaxAccountSchemaBase.superRefine((value, ctx) => {
   requireChannelOpenAllowFrom({
     channel: "max-messenger",
@@ -430,6 +448,7 @@ const MaxAccountSchema = MaxAccountSchemaBase.superRefine((value, ctx) => {
     ctx,
     requireOpenAllowFrom,
   });
+  requireTokenMutex(value, ctx);
   if (value.transport === "webhook" && !value.webhookUrl) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -450,6 +469,7 @@ export const MaxConfigSchema = MaxAccountSchemaBase.extend({
     ctx,
     requireOpenAllowFrom,
   });
+  requireTokenMutex(value, ctx);
 });
 ```
 
@@ -457,8 +477,8 @@ export const MaxConfigSchema = MaxAccountSchemaBase.extend({
 
 | Field | MAX shape (this plan) | Telegram equivalent | Notes |
 |---|---|---|---|
-| `token` (`SecretInput`) | direct | `botToken` | MAX uses the simpler "token" naming; Telegram inherited `botToken`. Internally we resolve via `resolveMaxToken()` mirroring `extensions/telegram/src/token.ts`. |
-| `tokenFile` | direct | `tokenFile` | Same. |
+| `token` (`SecretInput`) | direct (accepted but discouraged) | `botToken` | MAX uses the simpler "token" naming; Telegram inherited `botToken`. Internally we resolve via `resolveMaxToken()` mirroring `extensions/telegram/src/token.ts`. Recommended path is `tokenFile` (§8 #19). |
+| `tokenFile` | **recommended** — direct | `tokenFile` | Same. Zod schema refines that `token` and `tokenFile` are mutually exclusive; the runtime resolver priority is env → tokenFile → token, matching `extensions/telegram/src/token.ts:147-191`. |
 | `apiRoot` | direct | `apiRoot` | Allows pinning `https://platform-api.max.ru` (default) or test endpoints. Same as `extensions/telegram/src/accounts.ts:117`. |
 | `transport: "polling" \| "webhook"` | explicit field | implicit (presence of `webhookUrl` switches to webhook) | MAX makes this explicit because the API requires `delete_webhook` before polling resumes. Explicit field surfaces the constraint in config and in doctor. |
 | `webhookUrl`, `webhookPort`, `webhookHost`, `webhookPath` | direct | direct | Same shape as Telegram. |
@@ -474,15 +494,19 @@ Top-level config example users will write into `~/.openclaw/openclaw.json`:
   "channels": {
     "max-messenger": {
       // Single-account form (Phase 1 MVP)
-      "tokenFile": "~/.openclaw/credentials/max-messenger-bcai.token",
+      "tokenFile": "~/.openclaw/secrets/max-messenger.token",
       "transport": "polling",
       "dmPolicy": "pairing",
       "allowFrom": ["12345678"],
 
-      // Multi-account form (Phase 5)
+      // Multi-account form (Phase 5) — every account uses `tokenFile` per §8 decision #19.
       "accounts": {
-        "bcai": { "tokenFile": "~/.openclaw/credentials/max-messenger-bcai.token" },
-        "test": { "token": "$MAX_BOT_TOKEN_TEST", "transport": "webhook", "webhookUrl": "https://example.com/max-messenger-test" }
+        "bcai": { "tokenFile": "~/.openclaw/secrets/max-messenger-bcai.token" },
+        "test": {
+          "tokenFile": "~/.openclaw/secrets/max-messenger-test.token",
+          "transport": "webhook",
+          "webhookUrl": "https://example.com/max-messenger-test"
+        }
       },
       "defaultAccount": "bcai"
     }
@@ -525,10 +549,10 @@ Branch: `feat/max-messenger-scaffolding`. PR title: `feat(max-messenger): channe
 
 #### Phase 1B — Polling supervisor + harness
 
-Goal: real polling against the fake-MAX harness (§6.1.7); all seven failure scenarios pass; ready to run against a real bot the moment a token is available.
+Goal: real polling against the fake-MAX harness (§6.1.7); all eight failure scenarios pass; ready to run against a real bot the moment a token is available.
 
 In scope (Phase 1B.0 — prerequisite, lands inside the same PR):
-- Fake-MAX test harness at `extensions/max-messenger/test/fake-max-server/` per §6.1.7 — `server.ts` plus the seven required scenario JSONs and `scenarios.test.ts`.
+- Fake-MAX test harness at `extensions/max-messenger/test/fake-max-server/` per §6.1.7 — `server.ts` plus the eight required scenario JSONs and `scenarios.test.ts`.
 
 In scope (Phase 1B):
 - Custom polling supervisor per §6.1.6: `monitor-polling.runtime.ts`, `polling-loop.ts`, `polling-http.ts`, `marker-store.ts`, `dedup-cache.ts`. Bypasses `bot.start()`; owns the loop.
@@ -540,23 +564,78 @@ In scope (Phase 1B):
 - Optionally (per §9 N5): surface `polling.restart` count in `openclaw status` if it costs <2 h; otherwise defer to Phase 5.
 
 Tests / proof:
-- All seven §6.1.7 scenarios pass: `happy-path`, `429-with-retry-after`, `5xx-then-success`, `network-drop`, `slow-response`, `marker-replay`, `401-revoked`.
+- All eight §6.1.7 scenarios pass: `happy-path`, `429-with-retry-after`, `5xx-then-success`, `network-drop`, `prolonged-outage`, `slow-response`, `marker-replay`, `401-revoked`.
 - Marker persistence round-trip test: kill supervisor mid-batch, restart, confirm no duplicate dispatch (dedup) and no missed events (marker resumes).
 - Token-rotation test: change token in config, confirm marker invalidates and `polling.marker_reset` emits.
 
 Branch: `feat/max-messenger-polling-supervisor`. PR title: `feat(max-messenger): polling supervisor + fake-MAX harness (Phase 1B)`.
 
-#### Phase 1C — Smoke test (no PR — manual procedure)
+#### Phase 1C — Manual smoke procedure on BCAi
 
-Goal: validate the supervisor against a real MAX bot once the token arrives.
+Goal: validate the Phase 1B supervisor against a real MAX bot on the BCAi gateway. Token is already issued (per §8 #20) so this step is unblocked and runs immediately after Phase 1B merges.
 
-Procedure (documented in `extensions/max-messenger/README.md`):
-1. Configure `channels.max-messenger.tokenFile` with the issued token.
-2. `openclaw start`; bot pairs with a private MAX chat.
-3. Walk through all nine rows of the §6.1.4 failure-modes table manually — induce each scenario where feasible (kill network mid-poll, revoke + reissue token, send rapid-fire messages, etc.) and confirm the supervisor's reaction matches the table.
-4. File any divergences as Phase 1 follow-ups.
+Also documented in `extensions/max-messenger/README.md` for future contributors; the section below is the canonical checklist for the first run.
 
-No code changes if the smoke passes. Owner runs this on BCAi.
+**Environment.** BCAi at `192.168.200.184` (SSH as `mikl`). The openclaw fork clone lives at `~/projects/openclaw-fork` on that host. Token file target: `/home/mikl/.openclaw/secrets/max-messenger.token`.
+
+**Runbook (execute in order):**
+
+1. **Sync fork to main after Phase 1A + 1B are merged.**
+   ```bash
+   ssh mikl@192.168.200.184
+   cd ~/projects/openclaw-fork
+   git fetch origin && git checkout main && git pull --ff-only origin main
+   ```
+2. **Install workspace deps.**
+   ```bash
+   pnpm install
+   ```
+3. **Provision the token file** (mode `600`, owner-readable only — matches the Telegram `tokenFile` convention).
+   ```bash
+   install -d -m 700 /home/mikl/.openclaw/secrets
+   printf '%s' "<PASTE_TOKEN_FROM_DEV_MAX_RU_DASHBOARD>" \
+     > /home/mikl/.openclaw/secrets/max-messenger.token
+   chmod 600 /home/mikl/.openclaw/secrets/max-messenger.token
+   ```
+4. **Add the channel block to `~/.openclaw/openclaw.json`** (single-account form; §5.3 example).
+   ```jsonc
+   {
+     "channels": {
+       "max-messenger": {
+         "tokenFile": "/home/mikl/.openclaw/secrets/max-messenger.token",
+         "transport": "polling",
+         "dmPolicy": "pairing",
+         "polling": { "timeoutSec": 30 }
+       }
+     }
+   }
+   ```
+5. **Start the gateway watch loop** (auto-reload on config or code changes).
+   ```bash
+   pnpm gateway:watch
+   ```
+   In another terminal `tail -F ~/.openclaw/logs/gateway.log` (or use `./scripts/clawlog.sh`) to watch for `max-messenger.polling.*` telemetry.
+6. **Happy-path pairing.** In the MAX mobile client, open the bot's chat and tap **Start**. Confirm the pairing prompt appears; approve it. Then send `ping` — the main agent must reply. Log line to expect: `max-messenger.polling.restart` count stays at zero.
+7. **Walk the nine rows of §6.1.4 failure-modes** in the following order (safest to riskiest):
+   - **Marker replay / dedup (§6.1.4 row 8):** send five messages fast, `pkill -HUP <gateway-pid>` (config-reload triggers marker reload from disk), confirm no duplicate reply.
+   - **SIGTERM during poll (§6.1.4 row 6):** during a long-poll gap, restart via `pnpm gateway:watch` restart — confirm graceful shutdown log and no lost inbound.
+   - **Slow response / request timeout (§6.1.4 row 2):** simulate by temporarily setting `polling.timeoutSec: 5` and using `tc qdisc add dev eth0 root netem delay 20000ms` on BCAi's outbound to `platform-api.max.ru`; confirm supervisor's `timeoutSec + 10` cap fires; then `tc qdisc del dev eth0 root`.
+   - **Network drop (§6.1.4 row 1):** `sudo systemctl stop systemd-networkd` for ~30 s, confirm exponential backoff logs, `sudo systemctl start systemd-networkd` and confirm recovery.
+   - **Prolonged outage (§6.1.4 row 1 + §6.1.7 `prolonged-outage` scenario):** repeat network drop but hold it for >90 s; confirm backoff caps at `maxBackoffMs = 30000` and never exceeds it, and that recovery still happens cleanly.
+   - **HTTP 5xx (§6.1.4 row 3):** temporarily point `apiRoot` at a local process that returns 500 for `/updates`; confirm supervisor retries with exponential backoff, then restore.
+   - **HTTP 429 with Retry-After (§6.1.4 row 4):** same as 5xx but return `429` + `Retry-After: 3`; confirm the supervisor waits exactly ~3 s.
+   - **HTTP 401 (§6.1.4 row 5):** overwrite the token file with random garbage; confirm `max-messenger.polling.fatal` fires, channel goes `unauthorized`, no further retries. Restore token file and confirm marker resets (hash mismatch) and polling resumes.
+   - **Marker-write failure (§6.1.4 row 9):** `chmod 000 ~/.openclaw/state/channels/max-messenger/`; confirm warning logs, dispatches still happen, no crash. Restore permissions.
+8. **Prod-readiness gate — check every item before signing off:**
+   - [ ] All nine §6.1.4 rows behave as documented (no divergence).
+   - [ ] `max-messenger.polling.fatal` never fires except in the deliberate 401 test.
+   - [ ] `max-messenger.polling.restart` counter stays at zero during the 30-minute happy-path idle window.
+   - [ ] `~/.openclaw/state/channels/max-messenger/default.json` exists and updates after every inbound.
+   - [ ] `openclaw status` shows the channel `healthy` after all tests complete.
+   - [ ] Log file contains no `dedup_key_missing` warnings for real messages (only for the deliberate malformed injection, if tried).
+9. **Sign-off.** If every gate item passes, comment on Phase 1B PR (post-merge) noting the smoke completed and paste the tail of `gateway.log`. This is the trigger for planning the upstream openclaw/openclaw PR (Phase 5+).
+
+If any gate item fails, file a follow-up issue tagged `max-messenger` and pause upstream planning until the divergence is resolved.
 
 ### 6.1 Long Polling Transport — Detailed Design (Phase 1B)
 
@@ -855,6 +934,7 @@ extensions/max-messenger/test/fake-max-server/
 │   ├── 429-with-retry-after.json
 │   ├── 5xx-then-success.json
 │   ├── network-drop.json
+│   ├── prolonged-outage.json
 │   ├── slow-response.json
 │   ├── marker-replay.json
 │   └── 401-revoked.json
@@ -883,13 +963,14 @@ extensions/max-messenger/test/fake-max-server/
 | `429-with-retry-after` | Supervisor honors `Retry-After` exactly (sec-int and HTTP-date variants); does not double-back-off. |
 | `5xx-then-success` | Exponential backoff doubles up to `maxBackoffMs`, resets on success. |
 | `network-drop` | `fetch` throws `TypeError`/`AbortError`; supervisor classifies as transient and retries. |
+| `prolonged-outage` | Continuous network errors for &gt;60 s (many consecutive retries). Verifies backoff caps at `maxBackoffMs` and never exceeds it, that consecutive-failure counter increments monotonically without blowing the stack, and that the supervisor recovers cleanly when the fake server finally returns 200. Complements `network-drop`, which only proves the first-retry classification. |
 | `slow-response` | Long-poll exceeds `timeoutSec + 10s`; supervisor's request timeout fires; loop treats as transient. |
 | `marker-replay` | Same `mid` returned in two consecutive batches; dedup cache drops the duplicate. |
 | `401-revoked` | Supervisor halts loop, sets status `unauthorized`, emits `polling.fatal`. |
 
 **Server contract.** `server.ts` exports `start({ scenarioPath, port })` and `stop()`; tests start it on an ephemeral port, point the supervisor's `apiRoot` at `http://localhost:<port>`, run, and assert the supervisor's behavior + emitted telemetry. README documents the manual workflow: `pnpm tsx extensions/max-messenger/test/fake-max-server/server.ts scenarios/<name>.json --port 9999` so the plugin can be exercised locally without modifying tests.
 
-This harness is the gating proof for the Phase 1B PR — supervisor lands when all seven scenarios pass against it.
+This harness is the gating proof for the Phase 1B PR — supervisor lands when all eight scenarios pass against it.
 
 ### Phase 2 — Webhook transport
 
@@ -987,6 +1068,8 @@ Numbered so they can be answered inline as a PR comment.
 
    **Resolution:** Registration starts immediately under **ООО «Бизнес-Климат Контрол»** (existing Минцифры registry experience → cleaner moderation than БС ФМ). Realistic ETA 5–10 working days. Phase 1 codes against a mocked SDK without a live token; live smoke is run after the token arrives.
 
+   **UPDATE:** Verification completed. Token issued. Phase 1C is no longer time-blocked (see §8 decisions #20 and the Phase 1C runbook in §6).
+
 2. **Channel id `"max"` vs `"max-messenger"`.** I propose `id: "max"` (short, matches user-facing branding). The aliases `["max-messenger"]` accept the longer form. If you'd prefer `"max-messenger"` as primary (to avoid clashing with future Anthropic "max" model labels in CLI completion), say so now — it's harder to rename later.
 
    **Resolution:** Use `id: "max-messenger"` as primary, `aliases: ["max"]` as shorthand. `"max"` is too generic to grep cleanly in logs/configs, conflicts with model labels, and upstream openclaw prefers fully-qualified channel ids (precedents: `nextcloud-talk` not `nc`, `google-chat` not `google`).
@@ -1051,6 +1134,8 @@ Locked from the PR #2 owner answers (https://github.com/mefodiytr/openclaw/pull/
 | 16 | Inbound dedup (per §9 N3)                      | LRU 10000 entries, TTL 1 h, keyed on `message.mid` and `callback_id`   | Cheap insurance against marker-write race + replay; no DB needed in Phase 1.                                                           |
 | 17 | Marker invalidation on token change (per §9 N7) | Yes — hash-keyed marker file `{ tokenHash, marker }`                  | Marker is per-bot state; rotating the token implies a possible identity change. Replay on first post-rotation poll absorbed by dedup (#16). |
 | 18 | Test harness location (per §9 N6)              | `extensions/max-messenger/test/fake-max-server/`                       | JSON-configurable fake MAX polling server; blocks Phase 1B supervisor PR; unblocks supervisor verification before bot moderation finishes (§6.1.7). |
+| 19 | Token storage                                  | `tokenFile` path (not inline `token`)                                  | Matches Telegram plugin convention (`extensions/telegram/src/token.ts`); keeps secrets out of the JSON config. Schema refines `token` and `tokenFile` as mutually exclusive (§5.2).                                             |
+| 20 | Bot token availability                         | Confirmed obtained (ООО «Бизнес-Климат Контрол» verification passed)   | Phase 1C is no longer time-blocked; smoke test on BCAi runs immediately after Phase 1B merges. Updates §7 Q1 Resolution.                                                                                                        |
 
 ---
 
